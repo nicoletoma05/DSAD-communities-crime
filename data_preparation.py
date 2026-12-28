@@ -1,8 +1,7 @@
-""" Data preparation for the Communities and Crime dataset.
+"""Data preparation and assumption checks for the Communities and Crime dataset.
 
-Reads data/crimedata.csv, checks its quality, keeps the complete rows,
-reduces skewness, standardizes the variables and saves data/crime_clean.csv,
-which is the input of factor_analysis.py and cca.py.
+Reads data/crimedata.csv and saves data/crime_clean.csv, which is the input of
+factor_analysis.py and cca.py.
 """
 
 from pathlib import Path
@@ -10,6 +9,7 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from scipy import stats
 from sklearn.preprocessing import StandardScaler
 
 BASE_DIR = Path(__file__).parent
@@ -28,7 +28,6 @@ X_LABELS = {
     "PctHousOwnOcc": "Owner-occupied homes (%)",
     "PopDens": "Population density",
 }
-
 # Y: crimes per 100,000 people
 Y_LABELS = {
     "murdPerPop": "Murder rate",
@@ -39,26 +38,26 @@ Y_LABELS = {
     "larcPerPop": "Larceny rate",
     "autoTheftPerPop": "Auto theft rate",
 }
-
 LABELS = {**X_LABELS, **Y_LABELS}
 X_VARS = list(X_LABELS)
 Y_VARS = list(Y_LABELS)
 ALL_VARS = X_VARS + Y_VARS
-
 LOG_VARS = ["medIncome", "PctPopUnderPov", "PctUnemployed", "PopDens"] + Y_VARS
-PERCENT_VARS = [name for name in X_VARS if name.startswith("Pct")]
 
-# Not analysed: identify the communities and color the CCA score plots
 ID_VARS = ["communityname", "state"]
-COLOR_VAR = "ViolentCrimesPerPop"
+COLOR_VAR = "ViolentCrimesPerPop"  # only colors the CCA score plots
+# These two columns mark communities left out in the robustness checks of the CCA
+POPULATION_FLAG = "population_mismatch"
+OUTLIER_FLAG = "multivariate_outlier"
 
-# A population this many times larger or smaller than the census one is suspicious
 POPULATION_RATIO_LIMIT = 1.5
-
-
-def print_section(title):
-    """Print a visible header before each group of results."""
-    print(f"\n{'=' * 78}\n{title}\n{'=' * 78}")
+OUTLIER_QUANTILE = 0.999
+LINEARITY_PAIRS = [
+    ("medIncome", "PctPopUnderPov"),
+    ("robbbPerPop", "autoTheftPerPop"),
+    ("PctKids2Par", "robbbPerPop"),
+    ("PctKids2Par", "murdPerPop"),
+]
 
 
 def load_data():
@@ -69,177 +68,202 @@ def load_data():
     return data.rename(columns={data.columns[0]: "communityname"})
 
 
-def check_structure(data):
-    """Report the dataset size, the variable types and the duplicates."""
-    print_section("1. STRUCTURE")
-    print(f"Rows: {data.shape[0]}, columns: {data.shape[1]}")
-    print(f"Fully duplicated rows: {data.duplicated().sum()}")
-    print(f"Duplicated community and state pairs: {data.duplicated(ID_VARS).sum()}")
-    print("\nTypes of the analysed variables:")
-    print(data[ALL_VARS].dtypes.to_string())
-
-
-def check_impossible_values(data):
-    """Count values outside the range that each variable can logically take."""
-    print_section("2. IMPOSSIBLE VALUES")
+def check_quality(data):
+    """Report the size, the duplicates, the impossible and the missing values."""
     values = data[ALL_VARS]
-    upper_limit = pd.Series(np.inf, index=ALL_VARS)
-    upper_limit[PERCENT_VARS] = 100
+    percentages = [name for name in X_VARS if name.startswith("Pct")]
+    impossible = (values < 0).sum().sum() + (values[percentages] > 100).sum().sum()
 
-    outside = (values < 0) | (values > upper_limit)
-    # Zero crimes are possible, but zero income or zero density are not
-    for name in ["medIncome", "PopDens"]:
-        outside[name] |= values[name] == 0
+    print("\n--- DATA QUALITY ---")
+    print(f"Rows: {data.shape[0]}, columns: {data.shape[1]}")
+    print(f"Duplicated communities: {data.duplicated(ID_VARS).sum()}")
+    print(f"Impossible values (negative or percentages above 100): {impossible}")
 
-    print(pd.DataFrame({
-        "min": values.min(),
-        "max": values.max(),
-        "impossible": outside.sum(),
-        "zeros": (values == 0).sum(),
-    }).round(2).to_string())
+    print("\nMissing values by variable:")
+    print(values.isna().sum().to_string())
+    incomplete = values.isna().any(axis=1)
+    by_state = incomplete.groupby(data["state"]).agg(communities="size", incomplete="sum")
+    print("\nIncomplete communities by state:")
+    print(by_state[by_state["incomplete"] > 0].to_string())
 
 
-def check_crime_denominator(data):
-    """Compare the census population with the one behind the crime rates."""
-    print_section("3. POPULATION USED FOR THE CRIME RATES")
+def flag_population_mismatch(data):
+    """Mark communities whose crime rates use a very different population."""
     # rate = count / population * 100,000, so the population can be recovered
     crime_population = data["larcenies"] / data["larcPerPop"] * 100_000
     ratio = data["population"] / crime_population
-    suspicious = (ratio > POPULATION_RATIO_LIMIT) | (ratio < 1 / POPULATION_RATIO_LIMIT)
+    mismatch = (ratio > POPULATION_RATIO_LIMIT) | (ratio < 1 / POPULATION_RATIO_LIMIT)
+    complete = data[ALL_VARS].notna().all(axis=1)
 
+    print("\n--- POPULATION USED FOR THE CRIME RATES ---")
     print(f"Median ratio census / crime-rate population: {ratio.median():.3f}")
-    print(f"Communities where they differ more than {POPULATION_RATIO_LIMIT} times: "
-          f"{suspicious.sum()}")
-    report = data[ID_VARS + ["population"]].assign(
-        crime_population=crime_population.round(), ratio=ratio.round(2))
-    print("\nFive largest ratios (crime rates probably overstated):")
-    print(report.nlargest(5, "ratio").to_string(index=False))
-    print("\nFive smallest ratios (crime rates probably understated):")
-    print(report.nsmallest(5, "ratio").to_string(index=False))
+    print(f"Communities that differ more than {POPULATION_RATIO_LIMIT} times: {mismatch.sum()}, "
+          f"of which complete rows: {(mismatch & complete).sum()}")
 
-
-def check_missing_values(data):
-    """Report the missing values by variable and by state."""
-    print_section("4. MISSING VALUES")
-    missing = data[ALL_VARS].isna().sum()
-    print("By variable:")
-    print(pd.DataFrame({
-        "missing": missing,
-        "percent": (missing / len(data) * 100).round(2),
-    }).to_string())
-
-    incomplete = data[ALL_VARS].isna().any(axis=1)
-    by_state = incomplete.groupby(data["state"]).agg(["size", "sum"])
-    by_state.columns = ["communities", "incomplete"]
-    by_state["percent"] = (by_state["incomplete"] / by_state["communities"] * 100).round(1)
-    by_state = by_state[by_state["incomplete"] > 0]
-    print("\nBy state (only states with incomplete rows):")
-    print(by_state.sort_values("incomplete", ascending=False).to_string())
+    selected = data[ID_VARS + ALL_VARS + [COLOR_VAR]].copy()
+    selected[POPULATION_FLAG] = mismatch
+    return selected
 
 
 def keep_complete_rows(data):
     """Drop the incomplete rows and measure how the sample changes."""
-    print_section("5. EFFECT OF KEEPING ONLY COMPLETE ROWS")
-    is_complete = data[ALL_VARS].notna().all(axis=1)
-    kept, removed = data[is_complete], data[~is_complete]
-
-    print(f"Rows kept: {len(kept)} of {len(data)} ({len(kept) / len(data):.1%})")
-    print(f"Rows removed: {len(removed)}")
+    complete = data[ALL_VARS].notna().all(axis=1)
+    kept, removed = data[complete], data[~complete]
     lost_states = sorted(set(data["state"]) - set(kept["state"]))
-    print(f"States lost completely: {', '.join(lost_states) or 'none'}")
 
-    # Expressed in standard deviations, so all variables are comparable and
-    # the result does not depend on the sample size, unlike a p-value
+    print("\n--- EFFECT OF KEEPING ONLY COMPLETE ROWS ---")
+    print(f"Rows kept: {len(kept)} of {len(data)} ({len(kept) / len(data):.1%})")
+    print(f"States lost completely: {', '.join(lost_states)}")
+    # In standard deviations, the differences are comparable between variables
     difference = (removed[ALL_VARS].mean() - kept[ALL_VARS].mean()) / data[ALL_VARS].std()
-    print("\nMeans of kept and removed rows (each uses its available values):")
-    print(pd.DataFrame({
-        "mean_kept": kept[ALL_VARS].mean(),
-        "mean_removed": removed[ALL_VARS].mean(),
-        "n_removed": removed[ALL_VARS].count(),
-        "difference_in_sd": difference,
-    }).round(2).to_string())
+    print("Mean of removed rows minus mean of kept rows, in standard deviations:")
+    print(difference.round(2).to_string())
     return kept.reset_index(drop=True)
 
 
-def describe_variables(data):
-    """Print the descriptive statistics on the original scale."""
-    print_section("6. DESCRIPTIVE STATISTICS (complete rows, original scale)")
-    print(data[ALL_VARS].describe().T.drop(columns="count").round(2).to_string())
-
-
-def reduce_skewness(data):
-    """Apply log(1 + x) to the skewed variables and compare the skewness."""
-    print_section("7. SKEWNESS BEFORE AND AFTER log(1 + x)")
+def transform(data):
+    """Describe the variables and apply log(1 + x) to the skewed ones."""
     transformed = data.copy()
     # log(1 + x) instead of log(x), because some crime rates are zero
     transformed[LOG_VARS] = np.log1p(data[LOG_VARS])
-    print(pd.DataFrame({
-        "log_applied": [name in LOG_VARS for name in ALL_VARS],
-        "before": data[ALL_VARS].skew(),
-        "after": transformed[ALL_VARS].skew(),
-    }).round(2).to_string())
+
+    summary = data[ALL_VARS].describe().T[["mean", "std", "min", "50%", "max"]]
+    summary["zeros_%"] = (data[ALL_VARS] == 0).mean() * 100
+    summary["skew_before"] = data[ALL_VARS].skew()
+    summary["skew_after"] = transformed[ALL_VARS].skew()
+    print("\n--- DESCRIPTIVE STATISTICS AND SKEWNESS (original scale) ---")
+    print(summary.round(2).to_string())
     return transformed
 
 
-def plot_distributions(data, title, file_name, mark_log=False):
+def plot_distributions(data, title, file_name, log_vars=()):
     """Save one histogram for each analysed variable."""
-    fig, axes = plt.subplots(4, 4, figsize=(16, 13))
+    fig, axes = plt.subplots(3, 5, figsize=(20, 11))
+    axes.flat[-1].set_visible(False)  # 14 variables on 15 positions
     for ax, name in zip(axes.flat, ALL_VARS):
-        color = "steelblue" if name in X_VARS else "indianred"
-        is_log = mark_log and name in LOG_VARS
-        ax.hist(data[name], bins=40, color=color, edgecolor="white", linewidth=0.3)
+        ax.hist(data[name], bins=40, color="steelblue" if name in X_VARS else "indianred")
         ax.set_title(LABELS[name])
-        ax.set_xlabel("log(1 + value)" if is_log else "Original value")
+        ax.set_xlabel("log(1 + value)" if name in log_vars else "Original value")
         ax.set_ylabel("Communities")
-        # Fewer ticks, so that large values such as income do not overlap
-        ax.locator_params(axis="x", nbins=5)
-    for ax in axes.flat[len(ALL_VARS):]:
-        ax.set_visible(False)
+        ax.locator_params(axis="x", nbins=5)  # avoids overlapping income labels
+    fig.suptitle(f"{title} (blue: socioeconomic conditions, red: crime rates)", fontsize=16)
+    save_plot(fig, file_name)
 
-    fig.suptitle(f"{title}\n(blue: socioeconomic conditions, red: crimes per 100,000 people)",
-                 fontsize=15)
-    fig.tight_layout(rect=(0, 0, 1, 0.98))
+
+def plot_heatmap(matrix, title, file_name, figsize):
+    """Save an annotated heatmap for values between -1 and 1."""
+    fig, ax = plt.subplots(figsize=figsize)
+    # Fixed limits keep zero white and make the colors comparable between plots
+    image = ax.imshow(matrix, cmap="RdBu_r", vmin=-1, vmax=1, aspect="auto")
+    ax.set_xticks(range(matrix.shape[1]), matrix.columns, rotation=45, ha="right")
+    ax.set_yticks(range(matrix.shape[0]), matrix.index)
+    for (row, column), value in np.ndenumerate(matrix.to_numpy()):
+        ax.text(column, row, f"{value:.2f}", ha="center", va="center",
+                color="white" if abs(value) > 0.6 else "black")
+    ax.set_title(title)
+    fig.colorbar(image)
+    save_plot(fig, file_name)
+
+
+def save_plot(fig, file_name):
+    """Save a figure in the plots folder and free its memory."""
+    fig.tight_layout()
     fig.savefig(PLOTS_DIR / file_name, dpi=DPI)
     plt.close(fig)
 
 
-def standardize(data):
-    """Transform the analysed variables into z-scores."""
-    print_section("8. STANDARDIZATION")
-    standardized = data[ID_VARS + ALL_VARS + [COLOR_VAR]].copy()
-    standardized[ALL_VARS] = StandardScaler().fit_transform(data[ALL_VARS])
+def check_multicollinearity(data):
+    """Print the variance inflation factors inside each group of variables."""
+    print("\n--- VARIANCE INFLATION FACTORS ---")
+    for group, names in {"X": X_VARS, "Y": Y_VARS}.items():
+        # The VIFs are the diagonal of the inverse correlation matrix
+        vif = np.diag(np.linalg.inv(data[names].corr()))
+        print(f"{group}:")
+        print(pd.Series(vif, index=names).round(2).to_string())
 
-    means = standardized[ALL_VARS].mean()
-    # ddof=0 matches the formula used by StandardScaler
-    deviations = standardized[ALL_VARS].std(ddof=0)
-    print(f"Largest absolute mean: {means.abs().max():.6f}")
-    print(f"Standard deviations between {deviations.min():.6f} and {deviations.max():.6f}")
-    return standardized
+
+def plot_linearity(data):
+    """Plot relevant pairs of variables together with their linear fit."""
+    fig, axes = plt.subplots(2, 2, figsize=(13, 11))
+    for ax, (x_name, y_name) in zip(axes.flat, LINEARITY_PAIRS):
+        x, y = data[x_name], data[y_name]
+        slope, intercept = np.polyfit(x, y, 1)
+        ax.scatter(x, y, s=8, alpha=0.3, color="steelblue")
+        ax.axline((0, intercept), slope=slope, color="black")
+        ax.set_title(f"r = {x.corr(y):.2f}")
+        ax.set_xlabel(f"{LABELS[x_name]} (z-score)")
+        ax.set_ylabel(f"{LABELS[y_name]} (z-score)")
+    fig.suptitle("Linearity of selected relationships (transformed data)", fontsize=15)
+    save_plot(fig, "linearity.png")
+
+
+def check_normality(data):
+    """Run Mardia's test of multivariate normality."""
+    values = data[ALL_VARS].to_numpy()
+    n, p = values.shape
+    centered = values - values.mean(axis=0)
+    # Mardia's formulas use the covariance divided by n, not by n - 1
+    inverse = np.linalg.inv(np.cov(values.T, ddof=0))
+    # Diagonal: squared distance of each row to the center; the rest: pairs of rows
+    products = centered @ inverse @ centered.T
+
+    skewness = (products ** 3).mean()
+    chi_square = n * skewness / 6
+    degrees = p * (p + 1) * (p + 2) / 6
+    kurtosis = (np.diag(products) ** 2).mean()
+    normal_kurtosis = p * (p + 2)
+    z = (kurtosis - normal_kurtosis) / np.sqrt(8 * normal_kurtosis / n)
+
+    print("\n--- MULTIVARIATE NORMALITY (Mardia) AND SAMPLE SIZE ---")
+    print(f"Skewness: {skewness:.2f} (normal: 0), chi-square = {chi_square:.1f}, "
+          f"df = {degrees:.0f}, p = {stats.chi2.sf(chi_square, degrees):.3f}")
+    print(f"Kurtosis: {kurtosis:.2f} (normal: {normal_kurtosis}), "
+          f"z = {z:.1f}, p = {2 * stats.norm.sf(abs(z)):.3f}")
+    print(f"Observations per variable: {n / p:.0f}")
+
+
+def flag_outliers(data):
+    """Mark, without removing, the communities with unusual profiles."""
+    values = data[ALL_VARS]
+    centered = values - values.mean()
+    # Squared Mahalanobis distance: accounts for the correlations between variables
+    distance = ((centered @ np.linalg.inv(values.cov())).to_numpy() * centered).sum(axis=1)
+    threshold = stats.chi2.ppf(OUTLIER_QUANTILE, df=len(ALL_VARS))
+    outliers = distance > threshold
+
+    print("\n--- MULTIVARIATE OUTLIERS (Mahalanobis distance) ---")
+    print(f"Threshold: {threshold:.2f}")
+    print(f"Outliers: {outliers.sum()} ({outliers.mean():.1%}), "
+          f"of which with population mismatch: {(outliers & data[POPULATION_FLAG]).sum()}")
+    return data.assign(**{OUTLIER_FLAG: outliers})
 
 
 def main():
-    """Run all data preparation steps in order."""
+    """Run the data preparation and the assumption checks in order."""
     PLOTS_DIR.mkdir(exist_ok=True)
 
     raw = load_data()
-    check_structure(raw)
-    check_impossible_values(raw)
-    check_crime_denominator(raw)
-    check_missing_values(raw)
-
-    complete = keep_complete_rows(raw)
-    describe_variables(complete)
+    check_quality(raw)
+    complete = keep_complete_rows(flag_population_mismatch(raw))
+    transformed = transform(complete)
     plot_distributions(complete, "Distributions before transformation",
                        "distributions_before.png")
-
-    transformed = reduce_skewness(complete)
     plot_distributions(transformed, "Distributions after transformation",
-                       "distributions_after.png", mark_log=True)
+                       "distributions_after.png", LOG_VARS)
 
-    clean = standardize(transformed)
+    clean = transformed.copy()
+    clean[ALL_VARS] = StandardScaler().fit_transform(transformed[ALL_VARS])
+
+    plot_heatmap(clean[ALL_VARS].corr().rename(index=LABELS, columns=LABELS),
+                 "Correlations between the analysed variables",
+                 "correlation_matrix.png", figsize=(13, 11))
+    check_multicollinearity(clean)
+    plot_linearity(clean)
+    check_normality(clean)
+    clean = flag_outliers(clean)
+
     clean.to_csv(CLEAN_FILE, index=False)
-    print(f"\nSaved {CLEAN_FILE.name}: {clean.shape[0]} rows, {clean.shape[1]} columns, "
-          f"{clean.isna().sum().sum()} missing values")
+    print(f"\nSaved {CLEAN_FILE.name}: {clean.shape[0]} rows, {clean.shape[1]} columns")
 
 
 if __name__ == "__main__":
