@@ -1,5 +1,5 @@
 # Exploratory factor analysis of the socioeconomic and crime variables.
-# Reads data/crime_clean.csv and saves data/factor_scores.csv for cca.py.
+# Reads data/crime_clean.csv and saves the factor scores in data/factor_scores.csv.
 
 import warnings
 
