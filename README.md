@@ -166,27 +166,13 @@ The results remain almost the same on data not used for fitting. Without outlier
 
 ## 7. Limitations
 
-**Interpretation**
-
-- Association is not causation. For example, the results do not show that family structure causes crime.
-- The results describe communities, not individuals.
-- The first socioeconomic score is almost the same as one variable, children living with two parents (-0.98). It should not be read as an equal mix of all conditions.
-- The two factors overlap, and they explain population density poorly.
-
-**Data**
-
-- The data are old (1990 and 1995) and may not describe the present situation.
-- Only reported crimes are included.
-- Michigan and Illinois are completely missing after the incomplete rows were removed, and 59 of the 66 communities in Minnesota were lost. The results may not apply to these states.
-- The crime rates use 1995 FBI population values, which differ from the census ones. In 27 communities, 25 of them in the final sample, the two differ more than 1.5 times, so their rates may be overstated or understated.
-- The murder rate is zero in 45.3% of the communities, which no transformation can correct.
-
-**Statistics**
-
-- Multivariate normality is rejected, so p-values are approximate.
-- Communities in the same state may not be fully independent, so p-values and bootstrap intervals may look more precise than they are.
-- Bootstrap intervals of canonical correlations cannot show that a pair is zero, because the correlations are ordered and practically always positive. For the last pairs we rely on Wilks' tests.
-- The relation in pair 1 is slightly curved, while CCA describes only linear relations.
+- **Association is not causation.** The results describe communities, not individuals, and do not show that family structure causes crime, although children living with two parents dominate the first canonical pair.
+- **Old and incomplete crime data.** The data are from 1990 and 1995 and include only reported crimes.
+- **Missing states.** Michigan and Illinois are completely missing from the final sample, and 59 of the 66 communities in Minnesota were lost, so the results may not apply there.
+- **Uncertain crime rates.** In 25 communities of the final sample, the FBI population used for the rates differs more than 1.5 times from the census one. Their rates may be overstated or understated.
+- **Many zeros.** The murder rate is zero in 45.3% of the communities, which no transformation can correct.
+- **Population density** is poorly explained by the two factors (communality 0.18).
+- **Dependent observations.** Communities in the same state may not be fully independent, so p-values and bootstrap intervals may look more precise than they are.
 
 ## 8. Conclusion
 
